@@ -110,9 +110,17 @@ fn start_session(
                     events.send_blocking(TrayEvent::SessionStatus(target, "连接中", String::new()));
             }
             let connected = std::cell::Cell::new(false);
+            let healthy = std::cell::Cell::new(false);
             let attempted = std::cell::Cell::new(None);
             let phase = std::cell::Cell::new("发现设备／读取配置");
             let result = handshake::sync_target(&config, target, &stop, &|event| {
+                let session_status = || {
+                    if healthy.get() {
+                        "已连接"
+                    } else {
+                        "连接异常"
+                    }
+                };
                 if let Some(event) = analytics.borrow_mut().observe(&event) {
                     mi_clip::analytics::capture(event);
                 }
@@ -130,42 +138,54 @@ fn start_session(
                         phase.set("设备认证");
                         ("认证中", String::new())
                     }
-                    SyncEvent::Connected => {
+                    SyncEvent::Connected | SyncEvent::ConnectionHealthy => {
                         mi_clip::share_queue::set_connected(target, true);
                         phase.set("已连接／同步");
                         connected.set(true);
+                        healthy.set(true);
                         ("已连接", String::new())
                     }
-                    SyncEvent::Received(_) | SyncEvent::Sent(_) => ("已连接", String::new()),
-                    SyncEvent::Unsupported => ("已连接", "已跳过超出长度限制的内容".into()),
-                    SyncEvent::FileClipboardSkipped => {
-                        ("已连接", "该文件暂不支持同步，请复制普通文件后重试".into())
+                    SyncEvent::ConnectionStale => {
+                        mi_clip::share_queue::set_connected(target, false);
+                        phase.set("连接异常／等待设备心跳");
+                        connected.set(false);
+                        healthy.set(false);
+                        ("连接异常", "超过 30 秒未收到设备数据 · 正在检查连接".into())
                     }
+                    SyncEvent::Received(_) | SyncEvent::Sent(_) => {
+                        (session_status(), String::new())
+                    }
+                    SyncEvent::Unsupported => (session_status(), "已跳过超出长度限制的内容".into()),
+                    SyncEvent::FileClipboardSkipped => (
+                        session_status(),
+                        "该文件暂不支持同步，请复制普通文件后重试".into(),
+                    ),
                     SyncEvent::FileClipboardOffered(files) => (
-                        "已连接",
+                        session_status(),
                         format!("{files} 个文件已就绪 · 可在设备兼容应用粘贴"),
                     ),
                     SyncEvent::ImageClipboardOffered => {
-                        ("已连接", "图片已就绪 · 可在设备兼容应用粘贴".into())
+                        (session_status(), "图片已就绪 · 可在设备兼容应用粘贴".into())
                     }
                     SyncEvent::FileClipboardRequested => {
-                        ("已连接", "设备正在取用复制的文件".into())
+                        (session_status(), "设备正在取用复制的文件".into())
                     }
                     SyncEvent::FileClipboardSent(files) => {
-                        ("已连接", format!("已向设备发送 {files} 个文件"))
+                        (session_status(), format!("已向设备发送 {files} 个文件"))
                     }
                     SyncEvent::FileClipboardFailed => {
-                        ("已连接", "文件取用失败 · 请重新复制后粘贴".into())
+                        (session_status(), "文件取用失败 · 请重新复制后粘贴".into())
                     }
-                    SyncEvent::ShareStarted => ("已连接", "正在连接所选分享设备".into()),
+                    SyncEvent::ShareStarted => (session_status(), "正在连接所选分享设备".into()),
                     SyncEvent::ShareCompleted(files) => {
-                        ("已连接", format!("设备已确认接收 {files} 个文件"))
+                        (session_status(), format!("设备已确认接收 {files} 个文件"))
                     }
-                    SyncEvent::ShareFailed => {
-                        ("已连接", "文件分享失败 · 请查看共享窗口后重试".into())
-                    }
+                    SyncEvent::ShareFailed => (
+                        session_status(),
+                        "文件分享失败 · 请查看共享窗口后重试".into(),
+                    ),
                     SyncEvent::UnsupportedClipboard => {
-                        ("已连接", "设备复制的此类内容暂不支持".into())
+                        (session_status(), "设备复制的此类内容暂不支持".into())
                     }
                 };
                 let _ = events.send_blocking(TrayEvent::SessionStatus(target, status.0, status.1));

@@ -545,12 +545,38 @@ pub fn save_endpoints(path: &Path, endpoints: &[crate::discovery::Endpoint]) -> 
     private::save(path, &serde_json::to_vec(endpoints)?)
 }
 
-/// Configuration and raw replies stay in a private research directory.
+const PHONE_PROBE_AFTER: Duration = Duration::from_secs(15);
+const PHONE_STALE_AFTER: Duration = Duration::from_secs(30);
+const PHONE_TIMEOUT_AFTER: Duration = Duration::from_secs(45);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhoneHealth {
+    Healthy,
+    Stale,
+    TimedOut,
+}
+
+fn phone_probe_due(idle: Duration, since_probe: Duration) -> bool {
+    idle >= PHONE_PROBE_AFTER && since_probe >= PHONE_PROBE_AFTER
+}
+
+fn phone_health(idle: Duration) -> PhoneHealth {
+    if idle >= PHONE_TIMEOUT_AFTER {
+        PhoneHealth::TimedOut
+    } else if idle >= PHONE_STALE_AFTER {
+        PhoneHealth::Stale
+    } else {
+        PhoneHealth::Healthy
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum SyncEvent {
     Connecting(SocketAddr),
     Authenticating,
     Connected,
+    ConnectionStale,
+    ConnectionHealthy,
     Received(usize),
     Sent(usize),
     Unsupported,
@@ -717,6 +743,7 @@ fn exchange(
             config.listen_seconds.unwrap_or(15).clamp(1, 86400)
         });
     let mut last_received = started;
+    let mut last_probe = started;
     let mut count = 0;
     let mut info = None;
     let mut finished_sent = false;
@@ -769,6 +796,7 @@ fn exchange(
     let mut network_ready = false;
     #[cfg(feature = "clipboard")]
     let mut initial_clipboard = true;
+    let mut connection_stale = false;
     while Instant::now() < deadline {
         #[cfg(feature = "file-sharing")]
         {
@@ -878,18 +906,36 @@ fn exchange(
             authenticated || started.elapsed() < Duration::from_secs(20),
             "Phone authentication timed out"
         );
+        if network_ready && phone_probe_due(last_received.elapsed(), last_probe.elapsed()) {
+            transport.send(&networking_probe(
+                &config,
+                &identity,
+                &session,
+                active_key.as_ref().unwrap(),
+            )?)?;
+            last_probe = Instant::now();
+            diagnostic!("Phone keepalive probe sent; connection health still requires a reply.");
+        }
         // Manual file probes must remain available between phone interactions.
         // Their overall configured deadline still bounds the session.
-        if !(directory.is_some() && authenticated)
-            && last_received.elapsed() >= Duration::from_secs(120)
-        {
-            #[cfg(feature = "file-sharing")]
-            if let Some(sender) = outgoing.as_mut() {
-                let _ = sender
-                    .request
-                    .fail("Phone control connection idle for 120 seconds");
+        if !(directory.is_some() && authenticated) {
+            match phone_health(last_received.elapsed()) {
+                PhoneHealth::Healthy => (),
+                PhoneHealth::Stale if network_ready && !connection_stale => {
+                    connection_stale = true;
+                    on_event(SyncEvent::ConnectionStale);
+                }
+                PhoneHealth::Stale => (),
+                PhoneHealth::TimedOut => {
+                    #[cfg(feature = "file-sharing")]
+                    if let Some(sender) = outgoing.as_mut() {
+                        let _ = sender
+                            .request
+                            .fail("Phone control connection idle for 45 seconds");
+                    }
+                    anyhow::bail!("Phone connection timed out after 45 seconds without packets");
+                }
             }
-            anyhow::bail!("Phone connection timed out");
         }
         #[cfg(feature = "clipboard")]
         if config.clipboard_sync && network_ready && active_key.is_some() {
@@ -992,6 +1038,10 @@ fn exchange(
             continue;
         };
         last_received = Instant::now();
+        if connection_stale {
+            connection_stale = false;
+            on_event(SyncEvent::ConnectionHealthy);
+        }
         count += 1;
         save(&format!("reply-{count}.bin"), &reply)?;
         diagnostic!(
@@ -1317,6 +1367,7 @@ fn exchange(
                         &session,
                         session_key,
                     )?)?;
+                    last_probe = Instant::now();
                     #[cfg(feature = "clipboard")]
                     {
                         network_ready = true;
@@ -1512,6 +1563,38 @@ fn exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keepalive_probes_only_after_idle_and_rate_limit_themselves() {
+        assert!(!phone_probe_due(
+            PHONE_PROBE_AFTER - Duration::from_millis(1),
+            PHONE_PROBE_AFTER
+        ));
+        assert!(!phone_probe_due(
+            PHONE_PROBE_AFTER,
+            PHONE_PROBE_AFTER - Duration::from_millis(1)
+        ));
+        assert!(phone_probe_due(PHONE_PROBE_AFTER, PHONE_PROBE_AFTER));
+        assert!(phone_probe_due(PHONE_STALE_AFTER, PHONE_PROBE_AFTER));
+        assert!(PHONE_PROBE_AFTER < PHONE_STALE_AFTER);
+    }
+
+    #[test]
+    fn phone_health_marks_stale_before_disconnecting() {
+        assert_eq!(phone_health(Duration::ZERO), PhoneHealth::Healthy);
+        assert_eq!(
+            phone_health(PHONE_STALE_AFTER - Duration::from_millis(1)),
+            PhoneHealth::Healthy
+        );
+        assert_eq!(phone_health(PHONE_STALE_AFTER), PhoneHealth::Stale);
+        assert_eq!(
+            phone_health(PHONE_TIMEOUT_AFTER - Duration::from_millis(1)),
+            PhoneHealth::Stale
+        );
+        assert_eq!(phone_health(PHONE_TIMEOUT_AFTER), PhoneHealth::TimedOut);
+        assert!(PHONE_STALE_AFTER < PHONE_TIMEOUT_AFTER);
+    }
+
     #[test]
     fn rejects_unoffered_server_suites_and_invalid_key_formats() {
         let key = SecretKey::from_slice(&[1; 32]).unwrap();
