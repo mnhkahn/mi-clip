@@ -173,9 +173,13 @@ private final class CaptureController: NSObject, NSWindowDelegate {
     var sampling = false
     var previousApp: NSRunningApplication?
     var busy = false
+    var capturing = false
+    var recording = false
+    var wakeObserver: NSObjectProtocol?
     var generation = 0
     var shortcutLabel: String { UserDefaults.standard.string(forKey: "capture.shortcutLabel") ?? "⌃⌘A" }
     func registerShortcut() {
+        recording = false
         if let hotkey { UnregisterEventHotKey(hotkey); self.hotkey = nil }
         if handler == nil {
             var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -186,30 +190,60 @@ private final class CaptureController: NSObject, NSWindowDelegate {
                 DispatchQueue.main.async { capture.begin() }; return noErr
             }, 1, &event, nil, &handler)
         }
+        if wakeObserver == nil {
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                guard let self, !self.recording,
+                      UserDefaults.standard.object(forKey: "capture.enabled") as? Bool != false else { return }
+                self.registerShortcut()
+            }
+        }
         if UserDefaults.standard.object(forKey: "capture.enabled") as? Bool == false { settingStatus?.stringValue = "快捷键已关闭 · 可从菜单栏截图"; return }
         let key = UserDefaults.standard.object(forKey: "capture.key") as? UInt32 ?? UInt32(kVK_ANSI_A)
         let mods = UserDefaults.standard.object(forKey: "capture.mods") as? UInt32 ?? UInt32(controlKey | cmdKey)
         let result = RegisterEventHotKey(key, mods, EventHotKeyID(signature: 0x434C4950, id: 1), GetApplicationEventTarget(), 0, &hotkey)
+        if result != noErr { hotkey = nil }
         settingStatus?.stringValue = result == noErr ? "\(shortcutLabel) 已启用" : "快捷键被占用或注册失败（\(result)），请修改或重试"
         if result != noErr && settingsWindow == nil {
             DispatchQueue.main.async { self.settings(); self.settingStatus?.stringValue = "\(self.shortcutLabel) 被占用或注册失败，请修改或重试" }
         }
     }
     func stop() {
+        recording = false
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver); self.wakeObserver = nil }
         cancel(restoreFocus: false); if let hotkey { UnregisterEventHotKey(hotkey); self.hotkey = nil }
         if let handler { RemoveEventHandler(handler); self.handler = nil }
         settingsWindow?.delegate = nil; settingsWindow?.close(); settingsWindow = nil
         permissionWindow?.close(); permissionWindow = nil
     }
     func begin() {
-        guard !busy else { editor?.window.makeKeyAndOrderFront(nil); return }
+        if busy {
+            if let editor {
+                editor.window.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+                return
+            }
+            if !overlays.isEmpty {
+                overlays.forEach { $0.makeKeyAndOrderFront(nil) }
+                NSApp.activate(ignoringOtherApps: true)
+                return
+            }
+            if assembler != nil {
+                toolbar?.orderFrontRegardless()
+                return
+            }
+            if capturing { return }
+            busy = false
+        }
+        endRecording()
         guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
             showPermissionHelp()
             return
         }
         permissionWindow?.orderOut(nil)
         previousApp = NSWorkspace.shared.frontmostApplication
-        busy = true; generation += 1
+        busy = true; capturing = true; generation += 1
         let token = generation
         settingsWindow?.orderOut(nil)
         let screens = NSScreen.screens
@@ -217,6 +251,7 @@ private final class CaptureController: NSObject, NSWindowDelegate {
         func next(_ index: Int) {
             guard token == self.generation else { return }
             if index == screens.count {
+                self.capturing = false
                 guard !images.isEmpty else { self.cancel(restoreFocus: false); self.showPermissionHelp(captureFailed: true); return }
                 for (screen, image) in images {
                     let panel = CapturePanel(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -402,7 +437,7 @@ private final class CaptureController: NSObject, NSWindowDelegate {
     func cancel(restoreFocus: Bool = true) {
         let app = previousApp
         previousApp = nil
-        generation += 1; timer?.invalidate(); timer = nil; sampling = false
+        generation += 1; timer?.invalidate(); timer = nil; sampling = false; capturing = false
         editor?.removeInlineControls()
         overlays.forEach { $0.close() }; overlays.removeAll(); toolbar?.close(); toolbar = nil
         if let editor, !editor.isInline { editor.window.close() }; editor = nil; selectedView = nil; assembler = nil; stableFrame = nil; scrollMarks = []; busy = false
@@ -426,15 +461,34 @@ private final class CaptureController: NSObject, NSWindowDelegate {
         settingsWindow = panel; panel.center(); panel.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
     }
     func beginRecording() {
+        recording = true
         if let hotkey { UnregisterEventHotKey(hotkey); self.hotkey = nil }
-        settingStatus?.stringValue = "请按新快捷键（包含 Command 或 Control）"
+        settingStatus?.stringValue = "请按新快捷键（包含 Command 或 Control）· Esc 取消"
+    }
+    func endRecording() {
+        guard recording else { return }
+        recording = false
+        if settingsWindow?.firstResponder === recorder {
+            settingsWindow?.makeFirstResponder(nil)
+        }
+        registerShortcut()
+        recorder?.needsDisplay = true
+    }
+    func windowDidResignKey(_ notification: Notification) {
+        if notification.object as? NSWindow === settingsWindow { endRecording() }
     }
     func windowWillClose(_ notification: Notification) {
-        if notification.object as? NSWindow === settingsWindow { registerShortcut() }
+        if notification.object as? NSWindow === settingsWindow {
+            endRecording()
+            if hotkey == nil && UserDefaults.standard.object(forKey: "capture.enabled") as? Bool != false {
+                registerShortcut()
+            }
+        }
     }
     @objc func retryShortcut() { registerShortcut(); recorder?.needsDisplay = true }
     @objc func toggleShortcut() { UserDefaults.standard.set(enabled?.state == .on, forKey: "capture.enabled"); registerShortcut() }
     func shortcut(_ event: NSEvent) {
+        if event.keyCode == 53 { endRecording(); return }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         guard flags.contains(.command) || flags.contains(.control), let key = event.charactersIgnoringModifiers, !key.isEmpty else { settingStatus?.stringValue = "请包含 Command 或 Control 修饰键"; return }
         var modifiers: UInt32 = 0; var label = ""
@@ -446,6 +500,8 @@ private final class CaptureController: NSObject, NSWindowDelegate {
         UserDefaults.standard.set(UInt32(event.keyCode), forKey: "capture.key")
         UserDefaults.standard.set(modifiers, forKey: "capture.mods")
         UserDefaults.standard.set(label, forKey: "capture.shortcutLabel")
+        recording = false
+        if settingsWindow?.firstResponder === recorder { settingsWindow?.makeFirstResponder(nil) }
         registerShortcut(); recorder?.needsDisplay = true
     }
 }
@@ -454,6 +510,7 @@ private final class ShortcutRecorder: NSView {
     weak var owner: CaptureController?
     override var acceptsFirstResponder: Bool { true }
     override func mouseDown(with event: NSEvent) { owner?.beginRecording(); window?.makeFirstResponder(self); needsDisplay = true }
+    override func resignFirstResponder() -> Bool { owner?.endRecording(); return super.resignFirstResponder() }
     override func performKeyEquivalent(with event: NSEvent) -> Bool { if window?.firstResponder === self { owner?.shortcut(event); return true }; return false }
     override func keyDown(with event: NSEvent) { owner?.shortcut(event) }
     override func draw(_ dirtyRect: NSRect) {
@@ -1157,6 +1214,35 @@ func captureRunUITests(image: CGImage, output: URL) throws {
         defer { if let first { UnregisterEventHotKey(first) }; if let second { UnregisterEventHotKey(second) } }
         precondition(RegisterEventHotKey(UInt32(kVK_F19), mods, EventHotKeyID(signature: 0x54455354, id: 101), GetApplicationEventTarget(), 0, &second) != noErr)
     }
-    print("PASS: inline toolbar, movable selection, resize with annotations and undo, close cleanup, scroll entry, opaque redaction pixels and undo/redo, native editor layout, Chinese multiline text commit, zoom and non-stealing hotkey registration")
+
+    // Recording a shortcut must automatically restore the global hotkey when
+    // cancelled by Esc or when the settings window loses focus.
+    let defaults = UserDefaults.standard
+    let savedKeys = ["capture.enabled", "capture.key", "capture.mods", "capture.shortcutLabel"]
+    let savedDefaults = Dictionary(uniqueKeysWithValues: savedKeys.map { ($0, defaults.object(forKey: $0)) })
+    defer {
+        for (key, value) in savedDefaults {
+            if let value { defaults.set(value, forKey: key) } else { defaults.removeObject(forKey: key) }
+        }
+    }
+    defaults.set(true, forKey: "capture.enabled")
+    defaults.set(UInt32(kVK_F18), forKey: "capture.key")
+    defaults.set(mods, forKey: "capture.mods")
+    defaults.set("⌃⌥⇧⌘F18", forKey: "capture.shortcutLabel")
+    let shortcutController = CaptureController()
+    defer { shortcutController.stop() }
+    shortcutController.registerShortcut()
+    if shortcutController.hotkey != nil {
+        shortcutController.settings()
+        shortcutController.beginRecording()
+        precondition(shortcutController.recording && shortcutController.hotkey == nil, "recording must temporarily unregister the hotkey")
+        shortcutController.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: shortcutController.settingsWindow))
+        precondition(!shortcutController.recording && shortcutController.hotkey != nil, "losing focus during recording must restore the global hotkey")
+        shortcutController.beginRecording()
+        let esc = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: shortcutController.settingsWindow!.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!
+        shortcutController.shortcut(esc)
+        precondition(!shortcutController.recording && shortcutController.hotkey != nil, "pressing Esc during recording must restore the global hotkey")
+    }
+    print("PASS: inline toolbar, movable selection, resize with annotations and undo, close cleanup, scroll entry, opaque redaction pixels and undo/redo, native editor layout, Chinese multiline text commit, zoom, non-stealing hotkey registration and recording recovery")
 }
 #endif
