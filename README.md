@@ -1,5 +1,7 @@
 # Mi Clip
 
+[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-blue)](https://github.com/the-shop/mitnc)
+
 Mi Clip 是一款 macOS 菜单栏工具，可以找回复制过的内容、截图并标注，也能通过局域网和小米手机同步短文本、互传文件。手机端使用系统自带的小米互联。
 
 <p>

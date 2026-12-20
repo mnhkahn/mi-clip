@@ -3,7 +3,7 @@ name = "mi-clip"
 version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
-license = "MIT"
+license-file = "LICENSE"
 publish = false
 
 [features]
