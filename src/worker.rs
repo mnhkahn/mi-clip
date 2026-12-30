@@ -220,7 +220,9 @@ fn start_session(
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs();
-                    eprintln!("[{timestamp}] Mi Clip: {detail}; retry in {backoff}s");
+                    let line = format!("[{timestamp}] Mi Clip: {detail}; retry in {backoff}s");
+                    eprintln!("{line}");
+                    mi_clip::diagnostics::log(&format!("Mi Clip: {detail}; retry in {backoff}s"));
                 }
                 Ok(()) => (),
             };

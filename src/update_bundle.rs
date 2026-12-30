@@ -183,7 +183,11 @@ pub(super) fn prepare(
     let archive = root.join("update.zip");
     let result = (|| {
         crate::private::save(&archive, bytes)?;
-        extract(bytes, release, &root.join("checked"))?;
+        let checked = root.join("checked");
+        extract(bytes, release, &checked)?;
+        // Remove the preflight copy once verified so Spotlight/LaunchServices
+        // never indexes a duplicate Clip.app while the update awaits restart.
+        let _ = fs::remove_dir_all(&checked);
         Ok(archive.clone())
     })();
     if result.is_err() {
@@ -540,7 +544,8 @@ mod tests {
         let root = directory();
         let exe = root.join("Clip.app/Contents/MacOS/mi-clip");
         let archive = prepare(&bytes, &release, &exe).unwrap();
-        let app = archive.parent().unwrap().join("checked/Clip.app");
+        assert!(!archive.parent().unwrap().join("checked").exists());
+        let app = extract(&bytes, &release, &archive.parent().unwrap().join("checked")).unwrap();
         verify_app(&app, &release).unwrap();
         let ext = app.join("Contents/PlugIns/ClipShare.appex/Contents/MacOS/ClipShare");
         let mut file = fs::OpenOptions::new().append(true).open(ext).unwrap();

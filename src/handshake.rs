@@ -639,7 +639,15 @@ fn exchange(
     target: Option<SocketAddr>,
     on_event: &dyn Fn(SyncEvent),
 ) -> anyhow::Result<()> {
-    macro_rules! diagnostic { ($($arg:tt)*) => { if directory.is_some() { println!($($arg)*); } }; }
+    macro_rules! diagnostic {
+        ($($arg:tt)*) => {
+            if directory.is_some() {
+                println!($($arg)*);
+            } else if crate::diagnostics::active() {
+                crate::diagnostics::log(&format!($($arg)*));
+            }
+        };
+    }
     let base = config.canonicalize()?.parent().unwrap().to_path_buf();
     let mut config: ProbeConfig = serde_json::from_slice(&std::fs::read(config)?)?;
     for value in [
@@ -768,6 +776,8 @@ fn exchange(
     #[cfg(feature = "file-sharing")]
     let mut outgoing: Option<crate::share_sender::Sender> = None;
     #[cfg(feature = "file-sharing")]
+    let mut puller: Option<crate::clipboard_pull::Puller> = None;
+    #[cfg(feature = "file-sharing")]
     let mut share_scan = Instant::now();
     #[cfg(feature = "file-sharing")]
     let mut clipboard_offer: Option<std::sync::Arc<crate::clipboard_files::Offer>> = None;
@@ -829,9 +839,86 @@ fn exchange(
                     Ok(false) => (),
                 }
             }
+            if let Some(active_pull) = puller.as_mut() {
+                let result = active_pull.poll();
+                if result.is_ok() {
+                    last_received = last_received.max(active_pull.last_activity());
+                }
+                match result {
+                    Ok(Some(pulled)) => {
+                        let applied = match pulled {
+                            crate::clipboard_pull::Pulled::Text(text) => {
+                                let len = text.len();
+                                let res = crate::clipboard::write(&text).map(|count| {
+                                    clipboard_count = count;
+                                    last_text = Some(text);
+                                    len
+                                });
+                                res
+                            }
+                            crate::clipboard_pull::Pulled::Rich { plain, html } => {
+                                let fallback = plain.clone().or_else(|| {
+                                    html.as_deref()
+                                        .map(crate::clipboard_pull::strip_html)
+                                        .filter(|s| !s.is_empty())
+                                });
+                                let len = fallback
+                                    .as_ref()
+                                    .map_or(0, String::len)
+                                    .max(html.as_ref().map_or(0, String::len));
+                                crate::clipboard::write_rich(fallback.as_deref(), html.as_deref())
+                                    .map(|count| {
+                                        clipboard_count = count;
+                                        last_text = fallback;
+                                        len
+                                    })
+                            }
+                            crate::clipboard_pull::Pulled::Image { mime, bytes } => {
+                                let len = bytes.len();
+                                crate::clipboard::write_image(&mime, &bytes).map(|count| {
+                                    clipboard_count = count;
+                                    last_text = None;
+                                    len
+                                })
+                            }
+                        };
+                        match applied {
+                            Ok(len) => {
+                                clipboard_offer = None;
+                                on_event(SyncEvent::Received(len));
+                                crate::diagnostics::log(&format!(
+                                    "Phone → Mac: pulled clipboard applied ({len} bytes)"
+                                ));
+                            }
+                            Err(error) => {
+                                crate::diagnostics::log(&format!(
+                                    "Phone → Mac: applying pulled clipboard failed: {error:#}"
+                                ));
+                                on_event(SyncEvent::UnsupportedClipboard);
+                            }
+                        }
+                        puller = None;
+                        file_connection = None;
+                        file_service = None;
+                        file_notice = None;
+                    }
+                    Err(error) => {
+                        crate::diagnostics::log(&format!(
+                            "Phone → Mac: clipboard pull failed: {error:#}"
+                        ));
+                        on_event(SyncEvent::UnsupportedClipboard);
+                        puller = None;
+                        file_connection = None;
+                        file_service = None;
+                        file_notice = None;
+                    }
+                    Ok(None) => (),
+                }
+            }
             if stop.is_some()
                 && network_ready
                 && outgoing.is_none()
+                && puller.is_none()
                 && file_connection.is_none()
                 && share_scan.elapsed() >= Duration::from_millis(500)
             {
@@ -1017,12 +1104,13 @@ fn exchange(
         }
         let tick = Duration::from_millis(250);
         #[cfg(feature = "file-sharing")]
-        let tick = match outgoing.as_ref() {
-            Some(sender) => sender.control_wait(),
-            None if port_probe.as_ref().is_some_and(|probe| probe.running()) => {
+        let tick = match (outgoing.as_ref(), puller.as_ref()) {
+            (Some(sender), _) => sender.control_wait(),
+            (_, Some(active_pull)) => active_pull.control_wait(),
+            (None, None) if port_probe.as_ref().is_some_and(|probe| probe.running()) => {
                 Duration::from_millis(20)
             }
-            None => tick,
+            (None, None) => tick,
         };
         let slice = deadline.min(Instant::now() + tick);
         let reply = transport.receive(slice).map_err(|error| {
@@ -1164,6 +1252,69 @@ fn exchange(
                     continue;
                 }
             }
+            #[cfg(feature = "file-sharing")]
+            if let (Some(active_pull), Some(peer)) = (puller.as_mut(), peer_key.as_ref()) {
+                if number(logical, 2).unwrap_or(0) == 2
+                    && number(logical, 3).unwrap_or(0) == u64::from(active_pull.nonce)
+                    && number(logical, 4).unwrap_or(0) == 0
+                    && nested(logical, &[5]).is_ok_and(|body| number(body, 1).unwrap_or(0) == 4)
+                {
+                    let code = nested(logical, &[5, 5])
+                        .ok()
+                        .and_then(|b| number(b, 1).ok())
+                        .unwrap_or(0);
+                    crate::diagnostics::log(&format!(
+                        "Clipboard pull rejected/closed by phone (code {code})"
+                    ));
+                    on_event(SyncEvent::UnsupportedClipboard);
+                    puller = None;
+                    file_connection = None;
+                    file_service = None;
+                    continue;
+                }
+                if number(logical, 2).unwrap_or(0) == 2
+                    && number(logical, 4).unwrap_or(0) == 0
+                    && number(logical, 3).unwrap_or(0) == u64::from(active_pull.nonce)
+                {
+                    let incoming = match crate::file_channel::incoming_service_response(
+                        logical,
+                        session_key,
+                        peer,
+                        active_pull.nonce,
+                        crate::file_channel::PHONE_CLIPBOARD_SERVICE,
+                    ) {
+                        Ok(Some(incoming)) => incoming,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            crate::diagnostics::log(&format!(
+                                "Clipboard pull handshake failed: {error:#}"
+                            ));
+                            on_event(SyncEvent::UnsupportedClipboard);
+                            puller = None;
+                            file_connection = None;
+                            file_service = None;
+                            continue;
+                        }
+                    };
+                    if active_pull.peer.is_some() {
+                        continue;
+                    }
+                    active_pull.peer = Some(incoming.peer_id);
+                    file_connection = Some((incoming.peer_id, incoming.nonce));
+                    file_service = Some(crate::file_channel::PHONE_CLIPBOARD_SERVICE);
+                    crate::diagnostics::log(
+                        "Clipboard pull service proof verified; requesting logical channel",
+                    );
+                    transport.send(&logical_packet(
+                        2,
+                        incoming.peer_id.into(),
+                        incoming.nonce.into(),
+                        session_key,
+                        &active_pull.logical_request(),
+                    )?)?;
+                    continue;
+                }
+            }
             if file_advertised {
                 if let Some(peer) = peer_key.as_ref() {
                     // Invalid file proofs must not interrupt clipboard sync or
@@ -1175,7 +1326,7 @@ fn exchange(
                     };
                     if let Some(incoming) = incoming {
                         #[cfg(feature = "file-sharing")]
-                        if outgoing.is_some() {
+                        if outgoing.is_some() || puller.is_some() {
                             continue;
                         }
                         let is_clipboard = crate::file_channel::clipboard_service(incoming.service);
@@ -1258,6 +1409,13 @@ fn exchange(
                             .fail(&format!("Phone closed the share channel (code {code})"));
                         on_event(SyncEvent::ShareFailed);
                     }
+                    #[cfg(feature = "file-sharing")]
+                    if puller.take().is_some() {
+                        crate::diagnostics::log(&format!(
+                            "Phone closed clipboard pull channel (code {code})"
+                        ));
+                        on_event(SyncEvent::UnsupportedClipboard);
+                    }
                     file_connection = None;
                     file_port_binding = None;
                     file_notice = None;
@@ -1331,6 +1489,34 @@ fn exchange(
                         let mut payload = vec![sender.peer.unwrap(), 0];
                         payload.extend(sender.port_request()?);
                         transport.send(&frame(0x29, &payload)?)?;
+                        continue;
+                    }
+                    #[cfg(feature = "file-sharing")]
+                    if let Some(active_pull) = puller.as_mut() {
+                        if number(&plaintext, 1)? != 2 {
+                            continue;
+                        }
+                        let response = nested(&plaintext, &[3])?;
+                        let code = number(response, 1).unwrap_or(0) as u32 as i32;
+                        if code != 0 {
+                            crate::diagnostics::log(&format!(
+                                "Phone rejected clipboard pull logical channel (code {code})"
+                            ));
+                            on_event(SyncEvent::UnsupportedClipboard);
+                            puller = None;
+                            file_connection = None;
+                            file_service = None;
+                            continue;
+                        }
+                        let mut ack = integer(1, 3);
+                        ack.extend(message(4, &[]));
+                        transport.send(&logical_encrypted(&reply[4..], session_key, &ack)?)?;
+                        let mut payload = vec![active_pull.peer.unwrap(), 0];
+                        payload.extend(active_pull.port_request()?);
+                        transport.send(&frame(0x29, &payload)?)?;
+                        crate::diagnostics::log(
+                            "Clipboard pull logical channel accepted; port requested",
+                        );
                         continue;
                     }
                     if number(&plaintext, 1)? == 1 {
@@ -1418,6 +1604,19 @@ fn exchange(
                                         .request
                                         .fail(&format!("Opening the share channel: {error:#}"));
                                     return Err(error);
+                                }
+                                continue;
+                            }
+                            #[cfg(feature = "file-sharing")]
+                            if let Some(active_pull) = puller.as_mut() {
+                                if let Err(error) = active_pull.connect(&control, config.endpoint) {
+                                    crate::diagnostics::log(&format!(
+                                        "Clipboard pull connect failed: {error:#}"
+                                    ));
+                                    on_event(SyncEvent::UnsupportedClipboard);
+                                    puller = None;
+                                    file_connection = None;
+                                    file_service = None;
                                 }
                                 continue;
                             }
@@ -1514,6 +1713,95 @@ fn exchange(
                                     "Phone → Mac: text written to native clipboard, {} bytes.",
                                     text.len()
                                 );
+                            }
+                        }
+                        Some(crate::message_center::ClipboardEvent::Rich { plain, html }) => {
+                            let fallback = plain.map(str::to_owned).or_else(|| {
+                                #[cfg(feature = "file-sharing")]
+                                {
+                                    html.map(crate::clipboard_pull::strip_html)
+                                        .filter(|s| !s.is_empty())
+                                }
+                                #[cfg(not(feature = "file-sharing"))]
+                                {
+                                    None
+                                }
+                            });
+                            if fallback.is_none() || last_text.as_deref() != fallback.as_deref() {
+                                #[cfg(feature = "file-sharing")]
+                                {
+                                    clipboard_offer = None;
+                                    if file_service
+                                        .is_some_and(crate::file_channel::clipboard_service)
+                                    {
+                                        port_probe = None;
+                                        file_connection = None;
+                                        file_port_binding = None;
+                                        file_notice = None;
+                                        file_service = None;
+                                    }
+                                }
+                                clipboard_count =
+                                    crate::clipboard::write_rich(fallback.as_deref(), html)?;
+                                last_text = fallback;
+                                let bytes = html.map_or(0, str::len);
+                                on_event(SyncEvent::Received(bytes));
+                                diagnostic!(
+                                    "Phone → Mac: rich text written to native clipboard, {} bytes.",
+                                    bytes
+                                );
+                            }
+                        }
+                        Some(crate::message_center::ClipboardEvent::Pull { sequence, mimes }) => {
+                            diagnostic!(
+                                "Phone → Mac: clipboard pull announcement (seq={}, mimes={:?}).",
+                                sequence,
+                                mimes
+                            );
+                            #[cfg(feature = "file-sharing")]
+                            if files_enabled && outgoing.is_none() {
+                                if file_connection.is_none() || puller.is_some() {
+                                    puller = None;
+                                    file_connection = None;
+                                    file_service = None;
+                                    file_notice = None;
+                                    match crate::clipboard_pull::Puller::new(sequence, mimes) {
+                                        Ok(active_pull) => {
+                                            let signing = p256::ecdsa::SigningKey::from_slice(
+                                                &base64::engine::general_purpose::STANDARD
+                                                    .decode(&identity.private_key)?,
+                                            )?;
+                                            let inner =
+                                                crate::file_channel::sync_reply_for_service(
+                                                    key,
+                                                    &signing,
+                                                    &session.user_id,
+                                                    crate::file_channel::PHONE_CLIPBOARD_SERVICE,
+                                                )?;
+                                            let mut logical = integer(1, 2);
+                                            logical.extend(integer(3, active_pull.nonce.into()));
+                                            logical.extend(message(5, &inner));
+                                            transport.send(&frame(
+                                                17,
+                                                &message(2, &message(1, &logical)),
+                                            )?)?;
+                                            puller = Some(active_pull);
+                                        }
+                                        Err(error) => {
+                                            crate::diagnostics::log(&format!(
+                                                "Clipboard pull setup failed: {error:#}"
+                                            ));
+                                            on_event(SyncEvent::UnsupportedClipboard);
+                                        }
+                                    }
+                                }
+                            } else {
+                                on_event(SyncEvent::UnsupportedClipboard);
+                            }
+                            #[cfg(not(feature = "file-sharing"))]
+                            {
+                                let _ = (sequence, mimes);
+                                on_event(SyncEvent::UnsupportedClipboard);
                             }
                         }
                         Some(crate::message_center::ClipboardEvent::Unsupported) => {

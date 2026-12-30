@@ -225,6 +225,13 @@ pub fn check_with_progress(mut downloading: impl FnMut(&str)) -> anyhow::Result<
     anyhow::ensure!(repository(REPOSITORY), "Update repository not configured");
     let arch = std::env::consts::ARCH;
     let executable = std::env::current_exe()?.canonicalize()?;
+    if let Some(parent) = bundle::app_root(&executable)
+        .and_then(|p| p.parent())
+        .or_else(|| executable.parent())
+    {
+        let active_ready = std::env::var_os("MICLIP_UPDATE_READY").map(PathBuf::from);
+        cleanup_stale_in(parent, active_ready.as_deref());
+    }
     let kind = if bundle::app_root(&executable).is_some() {
         Artifact::AppZip
     } else {
@@ -292,6 +299,64 @@ pub fn check_with_progress(mut downloading: impl FnMut(&str)) -> anyhow::Result<
         staged,
         executable,
     }))
+}
+
+fn is_hex_nonce(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn cleanup_stale_in(parent: &Path, active_ready: Option<&Path>) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if active_ready.is_some_and(|ready| ready == path) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if let Some(rest) = name.strip_prefix(".mi-clip-health-") {
+            if let Some(nonce) = rest.strip_suffix(".staging") {
+                if file_type.is_dir() && is_hex_nonce(nonce) && !path.join("Previous.app").exists()
+                {
+                    let _ = fs::remove_dir_all(&path);
+                }
+            } else if file_type.is_file() && is_hex_nonce(rest) {
+                let _ = fs::remove_file(&path);
+            }
+        } else if let Some(nonce) = name.strip_prefix(".mi-clip-update-") {
+            if file_type.is_file() && is_hex_nonce(nonce) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+/// Remove abandoned staging directories and files left behind by a crashed or
+/// killed previous instance. Preserves rollback backups (`Previous.app`) and
+/// skips startup cleanup while an update health check is still in flight.
+pub fn cleanup_stale() {
+    if std::env::var_os("MICLIP_UPDATE_READY").is_some() {
+        return;
+    }
+    let Ok(executable) = std::env::current_exe().and_then(|p| p.canonicalize()) else {
+        return;
+    };
+    let Some(parent) = bundle::app_root(&executable)
+        .and_then(|p| p.parent())
+        .or_else(|| executable.parent())
+    else {
+        return;
+    };
+    cleanup_stale_in(parent, None);
 }
 
 fn health_file(executable: &Path) -> anyhow::Result<PathBuf> {
@@ -603,6 +668,40 @@ mod tests {
         );
         assert_eq!(fs::read(target).unwrap(), b"original executable fixture");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_update_artifacts_are_cleaned_without_touching_backups_or_unrelated_files() {
+        let root = std::env::temp_dir().join(format!(
+            "miclip-stale-{:016x}",
+            u64::from_ne_bytes(private::random().unwrap())
+        ));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let stale_staging = root.join(".mi-clip-health-0123456789abcdef0123456789abcdef.staging");
+        let backup_staging = root.join(".mi-clip-health-fedcba9876543210fedcba9876543210.staging");
+        let stale_ready = root.join(".mi-clip-health-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let active_ready = root.join(".mi-clip-health-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let stale_binary = root.join(".mi-clip-update-cccccccccccccccccccccccccccccccc");
+        let unrelated = root.join("Clip.app");
+
+        fs::create_dir_all(stale_staging.join("checked/Clip.app")).unwrap();
+        fs::write(stale_staging.join("update.zip"), b"zip").unwrap();
+        fs::create_dir_all(backup_staging.join("Previous.app")).unwrap();
+        fs::write(&stale_ready, b"0.3.8").unwrap();
+        fs::write(&active_ready, b"0.3.10").unwrap();
+        fs::write(&stale_binary, b"bin").unwrap();
+        fs::create_dir(&unrelated).unwrap();
+
+        cleanup_stale_in(&root, Some(&active_ready));
+
+        assert!(!stale_staging.exists());
+        assert!(backup_staging.join("Previous.app").exists());
+        assert!(!stale_ready.exists());
+        assert!(active_ready.exists());
+        assert!(!stale_binary.exists());
+        assert!(unrelated.exists());
         fs::remove_dir_all(root).unwrap();
     }
 

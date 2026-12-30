@@ -65,7 +65,7 @@ pub const PANEL_WIDTH: f32 = 280.0;
 pub fn panel_size(detail: &str) -> gpui_rhai::gpui::Size<gpui_rhai::gpui::Pixels> {
     gpui_rhai::gpui::size(
         px(PANEL_WIDTH),
-        px(content_height(detail) + 40.0 + 28.0 + 32.0 + 32.0 + 232.0),
+        px(content_height(detail) + 40.0 + 28.0 + 32.0 + 32.0 + 32.0 + 232.0),
     )
 }
 
@@ -78,6 +78,7 @@ pub struct Panel {
     pub(crate) update_label: String,
     content_height: f32,
     devices: crate::devices::Devices,
+    diagnostics_enabled: bool,
     status: String,
 }
 impl Panel {
@@ -97,6 +98,10 @@ impl Panel {
     }
     pub(crate) fn set_devices(&mut self, devices: crate::devices::Devices, cx: &mut Context<Self>) {
         self.devices = devices;
+        cx.notify();
+    }
+    pub(crate) fn set_diagnostics(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.diagnostics_enabled = enabled;
         cx.notify();
     }
     pub fn update_label(&mut self, label: &str, cx: &mut Context<Self>) {
@@ -186,6 +191,7 @@ impl Panel {
             update_label,
             content_height: content_height(detail),
             devices: Default::default(),
+            diagnostics_enabled: mi_clip::diagnostics::file_enabled(),
             status: status.into(),
         }
     }
@@ -232,6 +238,12 @@ impl Render for Panel {
         };
         let discovery_enabled = self.devices.enabled;
         let discovery_switch = if discovery_enabled {
+            div().justify_end()
+        } else {
+            div().justify_start()
+        };
+        let diagnostics_enabled = self.diagnostics_enabled;
+        let diagnostics_switch = if diagnostics_enabled {
             div().justify_end()
         } else {
             div().justify_start()
@@ -422,6 +434,63 @@ impl Render for Panel {
                                 .try_send(crate::tray::TrayEvent::ClipboardHistory);
                         }))
                         .child("剪贴板历史"),
+                )
+                .child(
+                    div()
+                        .h(px(32.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(14.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child("诊断日志")
+                                .children(diagnostics_enabled.then(|| {
+                                    div()
+                                        .id("open-diagnostics-log")
+                                        .text_size(px(10.0))
+                                        .text_color(rgba(0x63d5b0ff))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|panel, _, _, _| {
+                                            let _ = panel.events.try_send(
+                                                crate::tray::TrayEvent::OpenDiagnosticsLog,
+                                            );
+                                        }))
+                                        .child("查看日志")
+                                })),
+                        )
+                        .child(
+                            diagnostics_switch
+                                .id("toggle-diagnostics")
+                                .w(px(34.0))
+                                .h(px(18.0))
+                                .flex()
+                                .items_center()
+                                .px(px(2.0))
+                                .rounded(px(9.0))
+                                .bg(if diagnostics_enabled {
+                                    rgba(0x63d5b0ff)
+                                } else {
+                                    rgba(0x484f5aff)
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|panel, _, _, _| {
+                                    let _ = panel
+                                        .events
+                                        .try_send(crate::tray::TrayEvent::ToggleDiagnostics);
+                                }))
+                                .child(div().size(px(14.0)).rounded(px(7.0)).bg(
+                                    if diagnostics_enabled {
+                                        rgba(0x10251fff)
+                                    } else {
+                                        rgba(0xf0f2f5ff)
+                                    },
+                                )),
+                        ),
                 )
                 .child(
                     div()

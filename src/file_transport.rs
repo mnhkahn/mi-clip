@@ -327,7 +327,6 @@ pub(crate) fn sdk_stream(id: u32, size: u64, name: &str, mime: &str) -> anyhow::
     fields.extend(tlv(0x101, 2, &payload)?);
     union(2, 0x100, &fields)
 }
-#[cfg(test)]
 pub(crate) fn sdk_event(id: u32, event: u32) -> anyhow::Result<Vec<u8>> {
     anyhow::ensure!(
         id > 0 && (2..=5).contains(&event),

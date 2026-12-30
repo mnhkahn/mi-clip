@@ -29,10 +29,11 @@ pub(crate) const SHARE_SERVICE: &str = "com.xiaomi.hyperConnect:miLyraShareTrans
 // A connection names the service on its recipient. Android advertises the
 // transfer service under its Mi Share package, not the Mac package above.
 pub(crate) const PHONE_SHARE_SERVICE: &str = "com.miui.mishare.connectivity:miLyraShareTransfer";
+pub(crate) const PHONE_CLIPBOARD_SERVICE: &str = "com.milink.service:universalClipboard";
 pub(crate) fn clipboard_service(service: &str) -> bool {
     matches!(
         service,
-        "com.xiaomi.hyperConnect:universalClipboard" | "com.milink.service:universalClipboard"
+        "com.xiaomi.hyperConnect:universalClipboard" | PHONE_CLIPBOARD_SERVICE
     )
 }
 
@@ -977,7 +978,7 @@ pub(crate) fn incoming_to(
     // initiator has already selected it; still require the current channel's
     // nonce, destination, encrypted credential and enrolled peer signature.
     let service = match service_name {
-        None | Some(b"") if destination == 2 => PHONE_SHARE_SERVICE,
+        None | Some(b"") if destination == 2 => "",
         Some(b"com.xiaomi.hyperConnect:miLyraShareTransfer") => SHARE_SERVICE,
         Some(b"com.miui.mishare.connectivity:miLyraShareTransfer") if destination != 0 => {
             PHONE_SHARE_SERVICE
@@ -985,7 +986,7 @@ pub(crate) fn incoming_to(
         Some(b"com.xiaomi.hyperConnect:universalClipboard") => {
             "com.xiaomi.hyperConnect:universalClipboard"
         }
-        Some(b"com.milink.service:universalClipboard") => "com.milink.service:universalClipboard",
+        Some(b"com.milink.service:universalClipboard") => PHONE_CLIPBOARD_SERVICE,
         _ => return Ok(None),
     };
     anyhow::ensure!(logical.len() <= 4096, "Oversized file-channel request");
@@ -1027,11 +1028,12 @@ pub(crate) fn incoming_to(
     }))
 }
 
-pub(crate) fn incoming_share_response(
+pub(crate) fn incoming_service_response(
     logical: &[u8],
     key: &[u8; 32],
     peer: &VerifyingKey,
     nonce: u32,
+    expected_service: &'static str,
 ) -> anyhow::Result<Option<Incoming>> {
     if number(logical, 2) != Some(2) || number(logical, 3) != Some(u64::from(nonce)) {
         return Ok(None);
@@ -1040,9 +1042,9 @@ pub(crate) fn incoming_share_response(
     if number(inner, 1) != Some(5) {
         return Ok(None);
     }
-    if std::env::var_os("MICLIP_DIAGNOSTICS").is_some() {
+    if crate::diagnostics::active() {
         let fields = wire::fields(bytes(inner, 6)?)
-            .ok_or_else(|| anyhow::anyhow!("Malformed share sync response"))?;
+            .ok_or_else(|| anyhow::anyhow!("Malformed service sync response"))?;
         let schema: Vec<_> = fields
             .iter()
             .map(|f| match f {
@@ -1050,16 +1052,31 @@ pub(crate) fn incoming_share_response(
                 Field::Integer(id, _) => format!("{id}:integer"),
             })
             .collect();
-        eprintln!("Mi Clip Share: sync response fields {}", schema.join(", "));
+        crate::diagnostics::log(&format!(
+            "Service sync response ({expected_service}): fields {}",
+            schema.join(", ")
+        ));
     }
-    let response = incoming_to(logical, key, peer, 2)?;
+    let mut response = incoming_to(logical, key, peer, 2)?
+        .ok_or_else(|| anyhow::anyhow!("Unexpected service response"))?;
+    if response.service.is_empty() {
+        response.service = expected_service;
+    }
     anyhow::ensure!(
-        response
-            .as_ref()
-            .is_some_and(|r| r.service == PHONE_SHARE_SERVICE),
-        "Unexpected share response service"
+        response.service == expected_service,
+        "Unexpected service response: {}",
+        response.service
     );
-    Ok(response)
+    Ok(Some(response))
+}
+
+pub(crate) fn incoming_share_response(
+    logical: &[u8],
+    key: &[u8; 32],
+    peer: &VerifyingKey,
+    nonce: u32,
+) -> anyhow::Result<Option<Incoming>> {
+    incoming_service_response(logical, key, peer, nonce, PHONE_SHARE_SERVICE)
 }
 
 #[cfg(test)]

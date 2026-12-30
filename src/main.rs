@@ -112,6 +112,7 @@ fn main() -> anyhow::Result<()> {
         None
     };
     if !smoke {
+        mi_clip::updater::cleanup_stale();
         if let Some(home) = std::env::var_os("HOME") {
             mi_clip::analytics::start(
                 std::path::PathBuf::from(home).join("Library/Application Support/MiClip"),
@@ -126,6 +127,7 @@ fn main() -> anyhow::Result<()> {
     gpui_rhai::gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
+            mi_clip::clipboard::use_main_thread();
             gpui_rhai::install(cx);
             if !smoke {
                 capture::start();

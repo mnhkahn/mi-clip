@@ -8,6 +8,9 @@ pub mod auth_cli;
 pub mod clipboard;
 #[cfg(feature = "file-sharing")]
 mod clipboard_files;
+#[cfg(feature = "file-sharing")]
+mod clipboard_pull;
+pub mod diagnostics;
 pub mod discovery;
 mod file_channel;
 pub mod file_feedback;

@@ -51,6 +51,8 @@ pub(crate) enum TrayEvent {
     CheckUpdate,
     RefreshDevices,
     ToggleDiscovery,
+    ToggleDiagnostics,
+    OpenDiagnosticsLog,
     Capture,
     CaptureSettings,
     ClipboardHistory,
@@ -677,6 +679,31 @@ use std::time::Duration;
                         crate::clipboard_history::open();
                         return Ok(());
                     }
+                    TrayEvent::ToggleDiagnostics => {
+                        let enabled = !mi_clip::diagnostics::file_enabled();
+                        if !testing {
+                            if let Err(error) = mi_clip::diagnostics::set_file_enabled(enabled) {
+                                eprintln!(
+                                    "Mi Clip diagnostics preference could not be saved: {error:#}"
+                                );
+                                return Ok(());
+                            }
+                        }
+                        if let Some(opened) = panel.as_ref() {
+                            let _ = opened
+                                .update(cx, |panel, _, cx| panel.set_diagnostics(enabled, cx));
+                        }
+                        return Ok(());
+                    }
+                    TrayEvent::OpenDiagnosticsLog => {
+                        if let Some(opened) = panel.as_ref() {
+                            opened.update(cx, |panel, window, _| hide_popup(panel, window))??;
+                        }
+                        if !testing {
+                            mi_clip::diagnostics::reveal_log();
+                        }
+                        return Ok(());
+                    }
                     TrayEvent::RefreshDevices => {
                         if !testing && !devices.enabled {
                             crate::devices::publish_catalogue(&[]);
@@ -757,8 +784,12 @@ use std::time::Duration;
                                 text
                             }
                         };
-                        if std::env::var_os("MICLIP_UPDATE_DIAGNOSTICS").is_some() {
-                            eprintln!("Mi Clip update state: {update_text}");
+                        if mi_clip::diagnostics::active()
+                            || std::env::var_os("MICLIP_UPDATE_DIAGNOSTICS").is_some()
+                        {
+                            mi_clip::diagnostics::log(&format!(
+                                "Mi Clip update state: {update_text}"
+                            ));
                         }
                         if let Some(opened) = panel.as_ref() {
                             let _ = opened
@@ -768,9 +799,7 @@ use std::time::Duration;
                     }
                     TrayEvent::SessionStatus(..) | TrayEvent::SessionFile(..) => unreachable!(),
                     TrayEvent::Status(status, detail) => {
-                        if std::env::var_os("MICLIP_DIAGNOSTICS").is_some() {
-                            println!("Mi Clip state: {status}; {detail}");
-                        }
+                        mi_clip::diagnostics::log(&format!("Mi Clip state: {status}; {detail}"));
                         connection_status = status;
                         connection_detail = detail;
                         if devices.enabled || status == "已连接" {
@@ -801,9 +830,9 @@ use std::time::Duration;
                         if changed {
                             detail_text.clear();
                         }
-                        if changed && std::env::var_os("MICLIP_DIAGNOSTICS").is_some() {
+                        if changed {
                             if let Some(detail) = feedback.detail() {
-                                println!("Mi Clip file state: {detail}");
+                                mi_clip::diagnostics::log(&format!("Mi Clip file state: {detail}"));
                             }
                         }
                         if changed && !testing {
