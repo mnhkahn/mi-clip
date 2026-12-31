@@ -126,7 +126,7 @@ pub(crate) fn download(url: &str, limit: usize) -> anyhow::Result<Response> {
         url,
         None,
         &[("User-Agent", "MiClip-updater")],
-        60,
+        300,
         limit,
         true,
     )
@@ -210,7 +210,7 @@ fn request_inner(
         set!(10001, state);
         set!(10029, state);
         set!(10023, list.0);
-        set!(13, c_long::from(timeout.clamp(1, 60)));
+        set!(13, c_long::from(timeout.clamp(1, 300)));
         set!(78, 5 as c_long);
         set!(99, 1 as c_long);
         set!(52, c_long::from(redirects));

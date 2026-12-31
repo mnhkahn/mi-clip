@@ -258,6 +258,8 @@ pub(crate) struct FileReceiver {
     sends: std::collections::VecDeque<ClipboardSend>,
     sent: u32,
     sent_pending: Option<u32>,
+    text_sent: u32,
+    text_bytes_pending: Option<u32>,
 }
 
 #[cfg(feature = "file-sharing")]
@@ -329,6 +331,8 @@ impl FileReceiver {
             sends: std::collections::VecDeque::new(),
             sent: 0,
             sent_pending: None,
+            text_sent: 0,
+            text_bytes_pending: None,
         })
     }
     pub fn serve_clipboard(&mut self, offer: std::sync::Arc<crate::clipboard_files::Offer>) {
@@ -336,6 +340,9 @@ impl FileReceiver {
     }
     pub fn take_sent(&mut self) -> Option<u32> {
         self.sent_pending.take()
+    }
+    pub fn take_text_sent(&mut self) -> Option<u32> {
+        self.text_bytes_pending.take()
     }
     fn send_pending(&mut self) -> anyhow::Result<()> {
         let (Some(offer), Some(reliable), Some(send)) = (
@@ -401,7 +408,7 @@ impl FileReceiver {
     }
     pub fn completed(&self) -> bool {
         if self.clipboard.is_some() {
-            self.sent > 0 && self.sends.is_empty()
+            (self.sent > 0 || self.text_sent > 0) && self.sends.is_empty()
         } else {
             !self.saved.is_empty() && self.saved.iter().all(|saved| *saved)
         }
@@ -598,6 +605,14 @@ impl FileReceiver {
                                         &self.transfer_key,
                                         &crate::file_transport::sdk_bytes(&reply.message)?,
                                     )?)?;
+                                    if let Some(bytes) = reply.text_bytes {
+                                        self.text_sent += 1;
+                                        self.text_bytes_pending = Some(bytes);
+                                        file_trace!(
+                                            self.capture,
+                                            "Clipboard text response sent directly."
+                                        );
+                                    }
                                     if let Some(index) = reply.file {
                                         anyhow::ensure!(
                                             self.sends.len() < 128,
@@ -1082,6 +1097,84 @@ pub(crate) fn incoming_share_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "file-sharing")]
+    #[test]
+    fn clipboard_text_offer_serves_direct_pull_over_kcp_and_marks_completed() {
+        use crate::file_transport as ft;
+        use std::{
+            net::{IpAddr, Ipv4Addr, UdpSocket},
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+        let text = "平板拉取文本验证 universalClipboard";
+        let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let key = [0x42; 32];
+        let mut server = FileReceiver::open(local, local, None, key, None).unwrap();
+        server.serve_clipboard(Arc::new(
+            crate::clipboard_files::Offer::from_text(text, 7).unwrap(),
+        ));
+        let socket = UdpSocket::bind((local, 0)).unwrap();
+        socket.connect((local, server.port().unwrap())).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let mut peer = kcp::Kcp::new(0x12345678, ProbeOutput(socket.try_clone().unwrap()));
+        peer.set_nodelay(true, 20, 2, true);
+        peer.set_wndsize(32, 128);
+        peer.set_mtu(1400).unwrap();
+        let mut info = ft::tlv(3, 0, &1u32.to_be_bytes()).unwrap();
+        info.extend(ft::tlv(3, 1, &1u32.to_be_bytes()).unwrap());
+        info.extend(ft::tlv(3, 2, &0xff00u32.to_be_bytes()).unwrap());
+        let mut branch = 0u16.to_be_bytes().to_vec();
+        branch.extend(ft::tlv(256, 0, &info).unwrap());
+        peer.send(&ft::tlv(257, u16::MAX, &branch).unwrap())
+            .unwrap();
+        peer.update(0).unwrap();
+        let started = Instant::now();
+        let mut packet = [0; 65536];
+        let mut got_text_reply = false;
+        while started.elapsed() < Duration::from_secs(5) && !got_text_reply {
+            server.poll().unwrap();
+            peer.update(started.elapsed().as_millis() as u32).unwrap();
+            peer.flush().unwrap();
+            loop {
+                match socket.recv(&mut packet) {
+                    Ok(n) => {
+                        peer.input(&packet[..n]).unwrap();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            while let Ok(size) = peer.peeksize() {
+                let mut message = vec![0; size];
+                peer.recv(&mut message).unwrap();
+                let Ok(plain) = ft::open(&key, &message) else {
+                    assert_eq!(ft::frame(&message).unwrap().tag, 4);
+                    let request = crate::wire::message(2, &crate::wire::integer(1, 7));
+                    peer.send(&ft::seal(&key, &ft::sdk_bytes(&request).unwrap()).unwrap())
+                        .unwrap();
+                    peer.flush().unwrap();
+                    continue;
+                };
+                let sdk = ft::frame(&plain).unwrap();
+                assert_eq!((sdk.kind, sdk.tag), (0x100, 1));
+                let fields = ft::nodes(sdk.value).unwrap();
+                let reply = fields[0].value;
+                assert_eq!(number(reply, 1), Some(2));
+                let body = crate::wire::bytes_field(reply, 4).unwrap();
+                assert_eq!(number(body, 1), Some(7));
+                assert_eq!(crate::wire::bytes_field(body, 5).unwrap(), text.as_bytes());
+                got_text_reply = true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(got_text_reply, "Server never answered direct text pull");
+        assert_eq!(server.take_text_sent(), Some(text.len() as u32));
+        assert_eq!(server.take_text_sent(), None);
+        assert_eq!(server.take_sent(), None);
+        assert!(server.completed());
+        drop(server);
+    }
+
     #[cfg(feature = "file-sharing")]
     #[test]
     fn clipboard_pull_uses_direct_sdk_frames_and_waits_for_phone_completion() {

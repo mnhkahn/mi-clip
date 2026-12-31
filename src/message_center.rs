@@ -268,6 +268,25 @@ pub fn text_payload(text: &str, sequence: u8) -> Option<Vec<u8>> {
     Some(payload)
 }
 
+/// Native clipboard pull announcement for text: MIME 239 with the pull bit set
+/// and an empty extension; the peer requests bytes over `universalClipboard`.
+pub(crate) fn text_pull_payload(sequence: u8) -> Vec<u8> {
+    use crate::wire::{integer, message};
+    let sequence = sequence & 127;
+    let packet = [
+        0,
+        CLIPBOARD_TOPIC,
+        0x20 | (sequence & 15),
+        ((sequence & 127) << 1) | 1,
+        MIME_TEXT_UNIVERSAL_BOTH,
+        0,
+    ];
+    let mut payload = vec![1];
+    payload.extend(integer(1, 4));
+    payload.extend(message(8, &message(1, &packet)));
+    payload
+}
+
 /// A lazy file announcement. The extension is a display name, never a file
 /// path or inline content; the authenticated peer must request the file bytes.
 pub(crate) fn file_payload(name: &str, sequence: u8, mimes: &[u8]) -> Option<Vec<u8>> {
@@ -327,6 +346,32 @@ mod tests {
         assert!(text_payload("", 0).is_none());
         assert!(text_payload(&"x".repeat(MAX_INLINE_TEXT + 1), 0).is_none());
         assert!(payload_text(&[0, 8, 4]).is_none());
+    }
+
+    #[test]
+    fn text_pull_announcement_matches_native_shape_and_decodes_to_pull() {
+        for sequence in [1u8, 7, 63, 127] {
+            let payload = text_pull_payload(sequence);
+            let body = crate::wire::bytes_field(&payload[1..], 8).unwrap();
+            let topic = decode(crate::wire::bytes_field(body, 1).unwrap())
+                .unwrap()
+                .remove(0);
+            assert_eq!(topic.id, CLIPBOARD_TOPIC);
+            assert_eq!(topic.sequence, sequence & 15);
+            assert_eq!(
+                topic.base,
+                [((sequence & 127) << 1) | 1, MIME_TEXT_UNIVERSAL_BOTH]
+            );
+            assert!(topic.extension.is_empty());
+            assert!(payload_text(&payload).is_none());
+            assert_eq!(
+                clipboard_event(&payload),
+                Some(ClipboardEvent::Pull {
+                    sequence,
+                    mimes: vec![MIME_TEXT_UNIVERSAL_BOTH],
+                })
+            );
+        }
     }
 
     #[test]

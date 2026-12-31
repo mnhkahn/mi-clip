@@ -22,8 +22,8 @@ UDP 是传输层协议。Clip 把一个数据报交给操作系统，指定手�
 
 | 通道 | 承载协议 | 实际传什么 |
 | --- | --- | --- |
-| ① 主连接 | KCP/UDP | 双向短文本的正文（每条最多 3072 个 UTF-8 字节）、剪贴板图片或文件的可用通知，以及发起分享的请求。[主连接实现](../src/handshake.rs#L911) |
-| ② 剪贴板数据通道 | KCP/UDP | 手机通过 `universalClipboard` 服务请求图片或文件。Mac 按请求读取字节，加密后分块发送，手机应用可以据此粘贴或显示预览。[按需发送](../src/file_channel.rs#L339) |
+| ① 主连接 | KCP/UDP | 剪贴板广播（Mac 发出的短文本 MIME 239 拉取公告、图片或文件通知；对端发来的内联短文本或拉取公告），以及发起分享的请求。Mac 端单条短文本最多 3072 个 UTF-8 字节。[主连接实现](../src/handshake.rs#L911) |
+| ② 剪贴板数据通道 | KCP/UDP | 对端通过 `universalClipboard` 服务向 Mac 拉取短文本、图片或文件：短文本直接返回 UTF-8 字节，文件和图片按请求分块发送。Mac 向手机/平板拉取剪贴板内容时方向相反。[按需发送](../src/file_channel.rs#L339) |
 | ③ 文件分享控制通道 | KCP/UDP | Finder 右键分享使用 `miLyraShareTransfer` 服务。双方在控制通道上协商 TCP 连接、交换文件清单，并传递接收与完成确认。[分享协商](../src/share_sender.rs#L256) |
 | ④ 文件分享数据通道 | TCP | 手机接受分享、文件流就绪后，Mac 把文件正文分块加密，通过协商好的 TCP 连接发给手机。[文件发送](../src/share_sender.rs#L438) · [文件块的加解密](../src/file_stream.rs#L129) |
 
@@ -34,7 +34,9 @@ sequenceDiagram
     participant M as Mac 上的 Clip
     participant P as 小米手机
     Note over M,P: 复制一句话
-    M->>P: ① 剪贴板消息中直接带上文本
+    M->>P: ① 广播短文本 MIME 239 拉取公告
+    P->>M: ② 通过 universalClipboard 请求文本
+    M->>P: ② 返回 UTF-8 文本字节
     Note over M,P: 复制一张 PNG，在微信里粘贴
     M->>P: ① 告知图片名称和类型
     P->>M: ② 请求读取这张图片

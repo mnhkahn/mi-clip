@@ -12,7 +12,10 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSImage, NSScreen, NSStatusBar,
     NSStatusBarButton, NSStatusItem, NSView, NSWindow, NSWorkspace,
 };
-use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSObjectProtocol, NSSize, ns_string};
+use objc2_foundation::{
+    MainThreadMarker, NSActivityOptions, NSData, NSObject, NSObjectProtocol, NSProcessInfo, NSSize,
+    ns_string,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::time::{Duration, Instant};
 
@@ -203,6 +206,16 @@ pub fn install(
 ) -> anyhow::Result<()> {
     let mtm = MainThreadMarker::new().ok_or_else(|| anyhow::anyhow!("main thread required"))?;
     let app = NSApplication::sharedApplication(mtm);
+    // Pair NSSupportsAutomaticTermination=True with a permanent NSProcessInfo
+    // opt-out so AppKit never marks a hidden-panel menu bar app eligible for
+    // silent automatic termination (TAL) with exit status 0.
+    let process_info = NSProcessInfo::processInfo();
+    process_info.disableAutomaticTermination(ns_string!("Mi Clip menu bar service"));
+    let activity = process_info.beginActivityWithOptions_reason(
+        NSActivityOptions::AutomaticTerminationDisabled,
+        ns_string!("Mi Clip menu bar service"),
+    );
+    std::mem::forget(activity);
     let reduced_motion = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
     if !app.setActivationPolicy(NSApplicationActivationPolicy::Accessory) {
         anyhow::bail!("accessory activation policy rejected");

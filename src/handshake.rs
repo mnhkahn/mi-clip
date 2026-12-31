@@ -959,6 +959,14 @@ fn exchange(
                 last_received = Instant::now();
                 on_event(SyncEvent::FileClipboardSent(files));
             }
+            if let Some(bytes) = probe.take_text_sent() {
+                last_received = Instant::now();
+                diagnostic!(
+                    "Phone pulled Mac clipboard text via universalClipboard; {} bytes delivered.",
+                    bytes
+                );
+                on_event(SyncEvent::Sent(bytes as usize));
+            }
             if let Some((received, total)) = probe.take_progress() {
                 last_received = Instant::now();
                 on_event(SyncEvent::File(crate::file_feedback::Event::Progress {
@@ -1041,8 +1049,64 @@ fn exchange(
                         file_service = None;
                     }
                 }
-                let text = match content {
-                    crate::clipboard::Content::Text(text) => Some(text),
+                match content {
+                    crate::clipboard::Content::Text(text) => {
+                        if last_text.as_deref() != Some(text.as_str()) {
+                            sequence = (sequence % 127) + 1;
+                            #[cfg(feature = "file-sharing")]
+                            {
+                                let mut offered = false;
+                                if files_enabled {
+                                    match crate::clipboard_files::Offer::from_text(&text, sequence)
+                                    {
+                                        Ok(offer) => {
+                                            transport.send(&encrypted_payload(
+                                                active_key.as_ref().unwrap(),
+                                                &offer.announcement(),
+                                            )?)?;
+                                            clipboard_offer = Some(std::sync::Arc::new(offer));
+                                            last_text = Some(text.clone());
+                                            on_event(SyncEvent::Sent(text.len()));
+                                            offered = true;
+                                            diagnostic!(
+                                                "Mac → phone: pullable text announced (MIME {}), {} bytes; awaiting pull.",
+                                                crate::message_center::MIME_TEXT_UNIVERSAL_BOTH,
+                                                text.len()
+                                            );
+                                        }
+                                        Err(error) => {
+                                            diagnostic!(
+                                                "Clipboard text offer unavailable: {error:#}."
+                                            );
+                                        }
+                                    }
+                                }
+                                if !offered {
+                                    if let Some(payload) =
+                                        crate::message_center::text_payload(&text, sequence)
+                                    {
+                                        transport.send(&encrypted_payload(
+                                            active_key.as_ref().unwrap(),
+                                            &payload,
+                                        )?)?;
+                                        on_event(SyncEvent::Sent(text.len()));
+                                        last_text = Some(text);
+                                    }
+                                }
+                            }
+                            #[cfg(not(feature = "file-sharing"))]
+                            if let Some(payload) =
+                                crate::message_center::text_payload(&text, sequence)
+                            {
+                                transport.send(&encrypted_payload(
+                                    active_key.as_ref().unwrap(),
+                                    &payload,
+                                )?)?;
+                                on_event(SyncEvent::Sent(text.len()));
+                                last_text = Some(text);
+                            }
+                        }
+                    }
                     content @ (crate::clipboard::Content::Files(_)
                     | crate::clipboard::Content::Image(_)) => {
                         let image = matches!(&content, crate::clipboard::Content::Image(_));
@@ -1078,27 +1142,8 @@ fn exchange(
                             let _ = content;
                             on_event(SyncEvent::FileClipboardSkipped);
                         }
-                        None
                     }
-                    crate::clipboard::Content::Unsupported => None,
-                };
-                if let Some(text) = text.filter(|t| Some(t) != last_text.as_ref()) {
-                    sequence = (sequence % 127) + 1;
-                    if let Some(payload) = crate::message_center::text_payload(&text, sequence) {
-                        transport
-                            .send(&encrypted_payload(active_key.as_ref().unwrap(), &payload)?)?;
-                        on_event(SyncEvent::Sent(text.len()));
-                        diagnostic!(
-                            "Mac → phone: encrypted text sent, {} bytes; delivery needs phone verification.",
-                            text.len()
-                        );
-                    } else {
-                        on_event(SyncEvent::Unsupported);
-                        diagnostic!(
-                            "Clipboard content skipped: empty or beyond inline text limit."
-                        );
-                    }
-                    last_text = Some(text);
+                    crate::clipboard::Content::Unsupported => (),
                 }
             }
         }

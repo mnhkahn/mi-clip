@@ -23,7 +23,8 @@ version = re.search(r'^version = "([^"]+)"', Path('Cargo.toml').read_text(), re.
 common = dict(CFBundleInfoDictionaryVersion='6.0', CFBundleShortVersionString=version,
               CFBundleVersion=version, LSMinimumSystemVersion='12.0', CFBundleSupportedPlatforms=['MacOSX'])
 main = dict(common, CFBundleIdentifier='com.cyeam.miclip', CFBundleExecutable='mi-clip',
-            CFBundleName='Clip', CFBundleDisplayName='Clip', CFBundlePackageType='APPL', LSUIElement=True, CFBundleIconFile='ClipApp.icns')
+            CFBundleName='Clip', CFBundleDisplayName='Clip', CFBundlePackageType='APPL', LSUIElement=True, CFBundleIconFile='ClipApp.icns',
+            NSSupportsAutomaticTermination=True)
 rule = {'NSExtensionActivationSupportsFileWithMaxCount': 128,
         'NSExtensionActivationSupportsImageWithMaxCount': 128,
         'NSExtensionActivationSupportsMovieWithMaxCount': 128}

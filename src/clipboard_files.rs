@@ -30,6 +30,7 @@ pub(crate) struct Source {
 enum SourceData {
     File(File, Fingerprint),
     Image(Vec<u8>),
+    Text(Vec<u8>),
 }
 fn file_type(name: &str) -> (u8, &'static str) {
     // Native MimeMapper codes, cross-checked offline. Unlike universal text
@@ -97,8 +98,33 @@ impl Offer {
                     }],
                 })
             }
-            _ => anyhow::bail!("Clipboard is not a file or image"),
+            crate::clipboard::Content::Text(text) => Self::from_text(&text, sequence),
+            crate::clipboard::Content::Unsupported => {
+                anyhow::bail!("Clipboard content is not a shareable offer")
+            }
         }
+    }
+    pub fn from_text(text: &str, sequence: u8) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (1..=crate::message_center::MAX_INLINE_TEXT).contains(&text.len()),
+            "Text clipboard length is outside offer limits"
+        );
+        Ok(Self {
+            sequence: sequence & 127,
+            files: vec![Source {
+                name: "Clipboard.txt".into(),
+                size: text.len() as u64,
+                data: SourceData::Text(text.as_bytes().to_vec()),
+                code: crate::message_center::MIME_TEXT_PLAIN,
+                mime: "text/plain",
+            }],
+        })
+    }
+    pub fn is_text(&self) -> bool {
+        matches!(
+            self.files.first().map(|file| &file.data),
+            Some(SourceData::Text(_))
+        )
     }
     pub fn open(paths: Vec<PathBuf>, sequence: u8) -> anyhow::Result<Self> {
         Self::open_files(paths, sequence, crate::file_store::MAX_FILE_SIZE)
@@ -149,6 +175,9 @@ impl Offer {
         })
     }
     pub fn announcement(&self) -> Vec<u8> {
+        if self.is_text() {
+            return crate::message_center::text_pull_payload(self.sequence);
+        }
         crate::message_center::file_payload(
             &self.files[0].name,
             self.sequence,
@@ -173,7 +202,7 @@ impl Offer {
         let source = self.check(index)?;
         anyhow::ensure!(offset <= source.size, "Invalid clipboard offset");
         let file = match &source.data {
-            SourceData::Image(bytes) => {
+            SourceData::Image(bytes) | SourceData::Text(bytes) => {
                 let start = offset as usize;
                 return Ok(bytes[start..bytes.len().min(start + 16384)].to_vec());
             }
@@ -193,11 +222,13 @@ impl Offer {
         let root = fields(bytes)?;
         let kind = number(&root, 1)?;
         let body_field = match kind {
+            0 if self.is_text() => 2,
             1 => 3,
             4 => 6,
             _ => anyhow::bail!("Unsupported clipboard request"),
         };
-        anyhow::ensure!(root.len() == 2, "Ambiguous clipboard envelope");
+        let expected_len = if kind == 0 { 1 } else { 2 };
+        anyhow::ensure!(root.len() == expected_len, "Ambiguous clipboard envelope");
         let body = fields(data(&root, body_field)?)?;
         let sequence = number(&body, 1)?;
         anyhow::ensure!(
@@ -205,6 +236,22 @@ impl Offer {
             "Expired clipboard offer"
         );
         match kind {
+            0 => {
+                anyhow::ensure!(
+                    body.len() == 1 && body.iter().all(|f| matches!(f, Field::Integer(1, _))),
+                    "Invalid clipboard text request"
+                );
+                let SourceData::Text(text) = &self.check(0)?.data else {
+                    anyhow::bail!("Clipboard offer is not text");
+                };
+                let mut response = wire::integer(1, sequence);
+                response.extend(wire::message(5, text));
+                Ok(Reply {
+                    message: envelope(2, 4, &response),
+                    file: None,
+                    text_bytes: Some(text.len() as u32),
+                })
+            }
             1 => {
                 anyhow::ensure!(
                     body.len() <= 1 && body.iter().all(|f| matches!(f, Field::Integer(1, _))),
@@ -222,6 +269,7 @@ impl Offer {
                 Ok(Reply {
                     message: envelope(3, 5, &response),
                     file: None,
+                    text_bytes: None,
                 })
             }
             4 => {
@@ -237,6 +285,7 @@ impl Offer {
                 Ok(Reply {
                     message: envelope(5, 7, &response),
                     file: Some(index),
+                    text_bytes: None,
                 })
             }
             _ => unreachable!(),
@@ -246,6 +295,7 @@ impl Offer {
 pub(crate) struct Reply {
     pub message: Vec<u8>,
     pub file: Option<usize>,
+    pub text_bytes: Option<u32>,
 }
 fn envelope(kind: u64, field: u32, body: &[u8]) -> Vec<u8> {
     let mut out = wire::integer(1, kind);
@@ -317,6 +367,59 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn text_offer_serves_direct_pull_and_metadata_fallback() {
+        let text = "平板剪贴板同步测试 clipboard";
+        let offer =
+            Offer::from_content(crate::clipboard::Content::Text(text.to_owned()), 110).unwrap();
+        assert!(offer.is_text());
+        assert_eq!(
+            crate::message_center::payload_text(&offer.announcement()),
+            None
+        );
+        assert_eq!(
+            crate::message_center::clipboard_event(&offer.announcement()),
+            Some(crate::message_center::ClipboardEvent::Pull {
+                sequence: 110,
+                mimes: vec![crate::message_center::MIME_TEXT_UNIVERSAL_BOTH],
+            })
+        );
+
+        // Native text pull: kind omitted (0), field 2 = { 1: sequence }.
+        let request = wire::message(2, &wire::integer(1, 110));
+        let reply = offer.reply(&request).unwrap();
+        assert_eq!(reply.file, None);
+        assert_eq!(reply.text_bytes, Some(text.len() as u32));
+        assert_eq!(number(&fields(&reply.message).unwrap(), 1).unwrap(), 2);
+        let body = wire::bytes_field(&reply.message, 4).unwrap();
+        assert_eq!(number(&fields(body).unwrap(), 1).unwrap(), 110);
+        assert_eq!(wire::bytes_field(body, 5).unwrap(), text.as_bytes());
+
+        // Stale sequence and non-text offers must reject direct text pulls.
+        let stale = wire::message(2, &wire::integer(1, 109));
+        assert!(offer.reply(&stale).is_err());
+        let image = Offer::from_content(
+            crate::clipboard::Content::Image(crate::clipboard::Image {
+                name: "Clipboard.png".into(),
+                bytes: vec![1, 2, 3],
+            }),
+            110,
+        )
+        .unwrap();
+        assert!(image.reply(&request).is_err());
+
+        // Fallback metadata + item path still describes a pullable text stream.
+        let meta_req = envelope(1, 3, &wire::integer(1, 110));
+        let meta = offer.reply(&meta_req).unwrap();
+        assert_eq!(meta.file, None);
+        assert_eq!(meta.text_bytes, None);
+        let item_req = envelope(4, 6, &wire::integer(1, 110));
+        let item = offer.reply(&item_req).unwrap();
+        assert_eq!(item.file, Some(0));
+        assert_eq!(offer.read(0, 0).unwrap(), text.as_bytes());
+        assert_eq!(offer.check(0).unwrap().mime, "text/plain");
+    }
+
     #[test]
     fn only_copied_pinned_unchanged_files_can_be_requested() {
         let root = std::env::temp_dir().join(format!(
